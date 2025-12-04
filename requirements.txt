@@ -1,0 +1,10 @@
+streamlit
+pymongo
+chromadb
+sentence-transformers
+transformers
+accelerate
+pydantic
+python-dotenv
+fastapi
+uvicorn
