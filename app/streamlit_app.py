@@ -11,12 +11,19 @@ if ROOT not in sys.path:
 
 from app.embeddings_service import encode_single
 from app.chroma_client import query_topk, get_collection
-from app.mongo_client import insert_kb_entry, get_kb_entries, log_query, get_history, get_kb_entry_by_name, get_db
+from app.mongo_client import (
+    insert_kb_entry, get_kb_entries, log_query, 
+    get_history, get_kb_entry_by_name, get_db
+)
 from app.llm_reasoner import reason_against_candidates
 from app.query_analyzer import analyze_query_features, boost_scores_by_features
-from app.hybrid_scoring import hybrid_fusion
+from app.hybrid_scoring import hybrid_fusion, apply_confidence_boost
 
-st.set_page_config(page_title="RAG Architecture Recommender", layout="wide")
+st.set_page_config(
+    page_title="RAG Architecture Recommender",
+    page_icon="🤖",
+    layout="wide"
+)
 
 # Session state defaults
 if "settings" not in st.session_state:
@@ -24,98 +31,133 @@ if "settings" not in st.session_state:
         "w_embed": 0.5,
         "w_llm": 0.5,
         "top_k": 5,
-        "enable_boosting": True
+        "enable_boosting": True,
+        "adaptive_weights": True  # NEW: Enable adaptive weighting
     }
 
 if "show_correction_form" not in st.session_state:
     st.session_state["show_correction_form"] = False
 
-st.title("RAG Architecture Recommender - Semantic Search + LLM")
+# Custom CSS for better UI
+st.markdown("""
+<style>
+    .main-header {
+        font-size: 2.5rem;
+        font-weight: bold;
+        background: linear-gradient(90deg, #667eea 0%, #764ba2 100%);
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+        margin-bottom: 1rem;
+    }
+    .metric-card {
+        background-color: #f0f2f6;
+        padding: 1rem;
+        border-radius: 0.5rem;
+        border-left: 4px solid #667eea;
+    }
+    .intent-badge {
+        display: inline-block;
+        padding: 0.25rem 0.75rem;
+        border-radius: 1rem;
+        background-color: #667eea;
+        color: white;
+        font-size: 0.9rem;
+        margin: 0.25rem;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+st.markdown('<div class="main-header">🤖 RAG Architecture Recommender</div>', unsafe_allow_html=True)
+st.markdown("**AI-powered recommendation system using Semantic Search + LLM Reasoning**")
 
 # Sidebar
-page = st.sidebar.selectbox("Page", ["Main", "Explorer", "History", "Settings"])
+page = st.sidebar.selectbox("📄 Page", ["🏠 Main", "🔍 Explorer", "📊 History", "⚙️ Settings"])
 
-# Get ChromaDB collection (do NOT reset here)
+# Get ChromaDB collection
 collection = get_collection("kb_collection")
 
 # ====================================================================
-# MAIN PAGE - form for recommendation
+# MAIN PAGE
 # ====================================================================
-if page == "Main":
-    st.header("Describe Your Problem")
+if page == "🏠 Main":
+    st.header("Describe Your RAG Problem")
 
     with st.form("recommend_form"):
         problem = st.text_area(
             "Problem Statement",
             height=150,
-            placeholder="Example: I need a chatbot that remembers user conversations and provides personalized responses..."
+            placeholder="Example: I need a chatbot that can understand images uploaded by users and remember conversation history..."
         )
 
-        domain = st.selectbox("Domain",
-            ["General", "Legal", "Medical", "Finance", "Technical", "Research", "Education"])
-
-        col1, col2, col3 = st.columns(3)
-
+        col1, col2 = st.columns(2)
+        
         with col1:
-            acc = st.slider(
-                "Accuracy Importance",
-                0.0, 1.0, 0.7, step=0.05,
-                help="Higher accuracy prioritizes architectures like Self-RAG, Graph RAG, and Memory-Augmented RAG. Use HIGH for critical systems."
+            domain = st.selectbox(
+                "Domain",
+                ["General", "Legal", "Medical", "Finance", "Technical", "Research", "Education"]
             )
-
+        
         with col2:
-            speed = st.slider(
-                "Speed Requirement",
-                0.0, 1.0, 0.5, step=0.05,
-                help="Higher speed prioritizes lightweight RAGs. Use HIGH for chatbots or real-time systems."
+            top_k = st.slider(
+                "Number of Candidates",
+                3, 10,
+                value=st.session_state.settings.get("top_k", 5),
+                help="How many architectures to evaluate. More = comprehensive but slower."
             )
 
-        with col3:
-            top_k = st.number_input(
-                "Candidate Count",
-                3, 10, value=st.session_state.settings.get("top_k", 5),
-                help="How many architectures should be evaluated? Higher = more options but slower. Lower = focused results."
+        # Advanced settings (collapsible)
+        with st.expander("⚙️ Advanced Settings"):
+            col_a, col_b = st.columns(2)
+            with col_a:
+                acc = st.slider("Accuracy Importance", 0.0, 1.0, 0.7, step=0.05)
+            with col_b:
+                speed = st.slider("Speed Requirement", 0.0, 1.0, 0.5, step=0.05)
+            
+            adaptive_mode = st.checkbox(
+                "Use Adaptive Weighting",
+                value=st.session_state.settings.get("adaptive_weights", True),
+                help="Automatically adjust embedding vs LLM weights based on query type"
             )
 
-        st.caption("""
-        **Why candidates?**  
-        Semantic search finds the top architectures based on vector similarity.  
-        These *candidates* are then passed to the LLM for deeper reasoning.  
-        Choosing 5–7 gives the best balance of variety + speed.
-        """)
+        submit = st.form_submit_button("🚀 Get Recommendation", use_container_width=True, type="primary")
 
-        submit = st.form_submit_button("Get Recommendation", use_container_width=True)
-
-    # When user submits, compute and store result in session_state (so UI persists)
+    # Process recommendation
     if submit and problem and problem.strip():
         progress = st.progress(0)
         status = st.empty()
 
         try:
-            # STEP 1: Analyze features
-            status.text("Analyzing query features...")
+            # STEP 1: Analyze features with intent detection
+            status.text("🔍 Analyzing query intent and features...")
             progress.progress(10)
             features = analyze_query_features(problem)
-
-            st.info(
-                f"**Detected features:** " +
-                f"{'Memory needed, ' if features['needs_memory'] else ''}" +
-                f"{'High accuracy needed, ' if features['needs_accuracy'] else ''}" +
-                f"{'Complex reasoning needed, ' if features['needs_reasoning'] else ''}" +
-                f"{'Multimodal, ' if features['is_multimodal'] else ''}" +
-                f"Complexity: {features['complexity_score']:.2f}"
-            )
-            time.sleep(0.2)
+            
+            # Display detected intent
+            primary_intent = features.get('primary_intent', 'simple')
+            intent_confidence = features.get('intent_confidence', 0.5)
+            
+            intent_col1, intent_col2 = st.columns([3, 1])
+            with intent_col1:
+                st.info(
+                    f"**🎯 Detected Intent:** `{primary_intent.upper()}` "
+                    f"(Confidence: {intent_confidence*100:.0f}%)\n\n"
+                    f"{'✅ Multimodal content' if features['is_multimodal'] else ''} "
+                    f"{'✅ Memory needed' if features['needs_memory'] else ''} "
+                    f"{'✅ High accuracy required' if features['needs_accuracy'] else ''} "
+                    f"{'✅ Complex reasoning' if features['needs_reasoning'] else ''}"
+                )
+            
+            time.sleep(0.3)
 
             # STEP 2: Semantic search
-            status.text("Semantic vector search (NOT keywords!)...")
+            status.text("🔎 Performing semantic vector search...")
             progress.progress(30)
             chroma_items = query_topk(collection, problem, top_k=int(top_k))
-            status.text(f"Found {len(chroma_items)} semantically similar architectures")
+            status.text(f"Found {len(chroma_items)} similar architectures")
             progress.progress(50)
             time.sleep(0.2)
 
-            # Prepare candidate lists
+            # Prepare candidates
             candidates = []
             candidate_names = []
             candidate_sims = []
@@ -140,63 +182,54 @@ if page == "Main":
                         "keywords": m.get("keywords", "").split(", ")
                     })
 
-            # If no candidates, save an empty indicator and show message later
             if not candidates:
-                st.warning("No semantically similar architectures found. Try increasing candidate count or seeding the KB.")
-                # store the "no results" state so UI can display helpful message
-                st.session_state["latest_result"] = {
-                    "hybrid": [],
-                    "problem": problem,
-                    "domain": domain,
-                    "features": features
-                }
-                # cleanup progress
+                st.warning("⚠️ No similar architectures found. Try different keywords or seed the knowledge base.")
                 progress.empty()
                 status.empty()
             else:
                 # STEP 3: LLM reasoning
-                status.text("LLM deep reasoning analysis...")
+                status.text("🤖 Running LLM deep reasoning analysis...")
                 progress.progress(70)
                 llm_out = reason_against_candidates(problem, candidates, top_k=int(top_k))
-                status.text("LLM reasoning complete")
+                status.text("✅ LLM reasoning complete")
                 progress.progress(85)
                 time.sleep(0.2)
 
-                # STEP 4: Hybrid fusion
-                status.text("Computing hybrid scores...")
+                # STEP 4: Hybrid fusion with adaptive weights
+                status.text("⚖️ Computing hybrid scores...")
                 progress.progress(90)
-                embed_items = [{"name": name, "score": sim} 
-               for name, sim in zip(candidate_names, candidate_sims)]
-
+                
+                embed_items = [
+                    {"name": name, "score": sim} 
+                    for name, sim in zip(candidate_names, candidate_sims)
+                ]
                 llm_items = llm_out.get("architecture_scores", [])
 
-                w_embed = st.session_state.settings["w_embed"]
-                w_llm = st.session_state.settings["w_llm"]
+                # Use adaptive or manual weights
+                if adaptive_mode:
+                    hybrid_results = hybrid_fusion(
+                        embed_items, llm_items,
+                        w_embed=0.5, w_llm=0.5,
+                        features=features  # Pass features for adaptive weighting
+                    )
+                else:
+                    w_embed = st.session_state.settings["w_embed"]
+                    w_llm = st.session_state.settings["w_llm"]
+                    hybrid_results = hybrid_fusion(
+                        embed_items, llm_items,
+                        w_embed=w_embed, w_llm=w_llm,
+                        features=None
+                    )
 
-                hybrid_results = hybrid_fusion(embed_items, llm_items, w_embed=w_embed, w_llm=w_llm)
-
-                # STEP 5: feature-based boosting
+                # STEP 5: Feature-based boosting
                 if st.session_state.settings.get("enable_boosting", True):
-                    status.text("Applying intelligent boosting...")
+                    status.text("⚡ Applying intelligent boosting...")
                     hybrid_results = boost_scores_by_features(hybrid_results, features)
+                
+                # STEP 6: Confidence boost for strong matches
+                hybrid_results = apply_confidence_boost(hybrid_results, features)
 
-                # --- Multimodal fallback: ensure correct recommendation for image queries
-                if features.get("is_multimodal", False):
-                    names_lower = [r.get("name", "").lower() for r in hybrid_results]
-                    if not any("multimodal" in n or "image" in n or "vision" in n for n in names_lower):
-                        # Create high-confidence fallback entry
-                        highest = max((r.get("final_score", 0.0) for r in hybrid_results), default=0.7)
-                        fallback = {
-                            "name": "Multimodal RAG",
-                            "final_score": max(0.92, highest * 0.98),
-                            "embed_score": 0.0,
-                            "llm_score": 0.95,
-                            "reasoning": "Injected fallback because query requests image/vision handling."
-                        }
-                        hybrid_results.append(fallback)
-                        hybrid_results.sort(key=lambda x: x["final_score"], reverse=True)
-
-                # Save full result into session state (so it persists across reruns)
+                # Save result to session state
                 st.session_state["latest_result"] = {
                     "hybrid": hybrid_results,
                     "problem": problem,
@@ -211,83 +244,96 @@ if page == "Main":
                 }
 
                 progress.progress(100)
-                status.text("Analysis complete!")
+                status.text("✨ Analysis complete!")
                 time.sleep(0.3)
                 progress.empty()
                 status.empty()
 
-                # Persist a history entry (brief)
+                # Log to history
                 try:
                     log_query({
                         "problem": problem,
                         "domain": domain,
                         "recommended": hybrid_results[0]["name"] if hybrid_results else None,
                         "confidence": hybrid_results[0]["final_score"] * 100 if hybrid_results else 0,
+                        "primary_intent": primary_intent,
+                        "intent_confidence": intent_confidence,
                         "all_scores": hybrid_results,
                         "timestamp": datetime.utcnow()
                     })
-                except Exception:
-                    # Don't block UI if logging fails
-                    pass
+                except Exception as e:
+                    print(f"Failed to log query: {e}")
 
         except Exception as e:
-            # show error and ensure no crash
-            st.error(f"Analysis failed: {e}")
+            st.error(f"❌ Analysis failed: {e}")
+            import traceback
+            st.code(traceback.format_exc())
             progress.empty()
             status.empty()
 
-    # ---------------------------
-    # DISPLAY RESULTS & FEEDBACK
-    # ---------------------------
+    # Display results
     if "latest_result" in st.session_state:
         result = st.session_state["latest_result"]
         hybrid_results = result.get("hybrid", [])
-        problem = result.get("problem", "")
-        domain = result.get("domain", "")
+        features = result.get("features", {})
 
         if not hybrid_results:
-            st.error("No recommendations available. Try re-seeding the KB or increasing candidate count.")
+            st.error("❌ No recommendations available.")
         else:
-            # top result
+            st.markdown("---")
             best = hybrid_results[0]
             recommended_name = best["name"]
             confidence = best["final_score"] * 100
 
-            st.success(f"### Recommended: **{recommended_name}**")
+            # Top recommendation card
+            st.success(f"### 🏆 Recommended: **{recommended_name}**")
 
-            # Confidence + scores
-            col1, col2, col3 = st.columns(3)
-
+            # Metrics
+            col1, col2, col3, col4 = st.columns(4)
+            
             col1.metric(
-                label="Confidence",
+                label="Overall Confidence",
                 value=f"{confidence:.1f}%",
-                help="Final score after hybrid fusion + boosting."
+                help="Final score after fusion + boosting"
             )
-
+            
             col2.metric(
-                label="Embedding Score",
+                label="Semantic Match",
                 value=f"{best.get('embed_score', 0.0)*100:.1f}%",
-                help="Semantic similarity between your query and architecture description."
+                help="Vector similarity score"
             )
-
+            
             col3.metric(
-                label="LLM Score",
+                label="LLM Reasoning",
                 value=f"{best.get('llm_score', 0.0)*100:.1f}%",
-                help="How well the architecture matches the problem based on LLM reasoning."
+                help="LLM analysis score"
+            )
+            
+            col4.metric(
+                label="Intent Match",
+                value=f"{features.get('intent_confidence', 0.5)*100:.0f}%",
+                help="Confidence in detected intent"
             )
 
+            # Reasoning
             st.markdown("### 💡 Why This Architecture?")
-            st.info(
-                best.get('reasoning', 'Selected based on hybrid similarity + LLM reasoning + feature boosting.'),
-                icon="💡"
-            )
+            reasoning = best.get('reasoning', 'Selected based on hybrid analysis.')
+            st.info(reasoning, icon="💡")
 
-            # Tabs with details
+            # Weights used (if available)
+            if "weights_used" in best:
+                weights = best["weights_used"]
+                st.caption(
+                    f"📊 Weights used: Embeddings={weights['embed']:.2f}, "
+                    f"LLM={weights['llm']:.2f}"
+                )
+
+            # Tabs
             tab1, tab2, tab3, tab4 = st.tabs([
-                "Details",
-                "Strengths & Weaknesses",
-                "Alternatives",
-                "Architecture Diagram"
+                "📋 Details",
+                "✅ Strengths & ⚠️ Weaknesses",
+                "🔄 Alternatives",
+                "📐 Architecture"
             ])
 
             with tab1:
@@ -302,159 +348,191 @@ if page == "Main":
                 if entry:
                     c1, c2 = st.columns(2)
                     with c1:
-                        st.markdown("**Strengths**")
+                        st.markdown("**✅ Strengths**")
                         for s in entry.get('strengths', []):
                             st.markdown(f"- {s}")
                     with c2:
-                        st.markdown("**Weaknesses**")
+                        st.markdown("**⚠️ Weaknesses**")
                         for w in entry.get('weaknesses', []):
                             st.markdown(f"- {w}")
 
             with tab3:
-                st.markdown("**Other Options:**")
-                for alt in hybrid_results[1:4]:
-                    st.markdown(f"- **{alt['name']}** ({alt['final_score']*100:.1f}% confidence)")
+                st.markdown("**🔄 Alternative Options:**")
+                for i, alt in enumerate(hybrid_results[1:4], 2):
+                    with st.expander(f"{i}. {alt['name']} ({alt['final_score']*100:.1f}%)"):
+                        st.write(alt.get('reasoning', 'No reasoning available'))
 
             with tab4:
                 entry = get_kb_entry_by_name(recommended_name)
                 if entry and entry.get('ascii_diagram'):
-                    st.code(entry['ascii_diagram'], language='mermaid')
+                    st.code(entry['ascii_diagram'], language='text')
 
-            # === FEEDBACK SECTION ===
+            # Feedback
             st.markdown("---")
-            st.markdown("### Was this recommendation helpful?")
+            st.markdown("### 📝 Was this recommendation helpful?")
 
-            # ensure last_result available for logging
             st.session_state["last_result"] = {
-                "problem": problem,
+                "problem": result.get("problem"),
                 "recommended": recommended_name,
                 "confidence": confidence
             }
 
             col_yes, col_no = st.columns(2)
 
-            # YES - accurate
-            if col_yes.button("Yes, accurate!", key="yes_feedback"):
+            if col_yes.button("✅ Yes, accurate!", key="yes_feedback"):
                 try:
-                    payload = {
+                    log_query({
                         **st.session_state.get("last_result", {}),
                         "feedback": "positive",
                         "timestamp": datetime.utcnow()
-                    }
-
-                    if "problem" not in payload:
-                        st.error("No active recommendation found. Please generate a result first.")
-                    else:
-                        log_query(payload)
-                        st.success("Feedback saved! Thank you.")
-
+                    })
+                    st.success("✅ Feedback saved! Thank you.")
                 except Exception as e:
-                    st.error(f"Failed to save feedback: {e}")
+                    st.error(f"❌ Failed to save feedback: {e}")
 
-            # NO - wrong recommendation → show correction form
-            if col_no.button("Wrong recommendation", key="no_feedback"):
+            if col_no.button("❌ Wrong recommendation", key="no_feedback"):
                 st.session_state["show_correction_form"] = True
-                # rerun so the form appears immediately
                 st.rerun()
 
-            # Correction form (shown after NO)
+            # Correction form
             if st.session_state.get("show_correction_form", False):
-                st.markdown("### Help us correct the architecture")
-
+                st.markdown("### 🔧 Help us improve")
                 with st.form("correction_form"):
                     all_archs = [e['name'] for e in get_kb_entries()]
-                    correct = st.selectbox("Correct architecture", all_archs)
+                    correct = st.selectbox("Correct architecture:", all_archs)
                     comment = st.text_area("What was wrong? (optional)")
-
-                    submit_btn = st.form_submit_button("Submit Correction")
-
-                    if submit_btn:
+                    
+                    if st.form_submit_button("Submit Correction"):
                         try:
-                            last = st.session_state.get("last_result", {})
-                            if "problem" not in last:
-                                st.error("No recommendation found to correct.")
-                            else:
-                                payload = {
-                                    **last,
-                                    "feedback": "correction",
-                                    "correct": correct,
-                                    "comment": comment,
-                                    "timestamp": datetime.utcnow()
-                                }
-                                log_query(payload)
-
-                                # Add query to correct architecture's example queries
-                                try:
-                                    db = get_db()
-                                    db.kb.update_one(
-                                        {"name": correct},
-                                        {"$addToSet": {"example_queries": last['problem']}}
-                                    )
-                                except Exception:
-                                    # non-fatal
-                                    pass
-
-                                st.success("Correction saved! System will improve.")
-                                st.session_state["show_correction_form"] = False
-                                # rerun so that form hides
-                                st.rerun()
-
+                            log_query({
+                                **st.session_state.get("last_result", {}),
+                                "feedback": "correction",
+                                "correct": correct,
+                                "comment": comment,
+                                "timestamp": datetime.utcnow()
+                            })
+                            
+                            # Add to correct architecture's examples
+                            db = get_db()
+                            db.kb.update_one(
+                                {"name": correct},
+                                {"$addToSet": {"example_queries": result.get("problem")}}
+                            )
+                            
+                            st.success("✅ Correction saved! System will improve.")
+                            st.session_state["show_correction_form"] = False
+                            st.rerun()
                         except Exception as e:
-                            st.error(f"Failed to save correction: {e}")
+                            st.error(f"❌ Failed to save: {e}")
 
 # ====================================================================
 # EXPLORER
 # ====================================================================
-elif page == "Explorer":
-    st.header("Architecture Explorer")
-
+elif page == "🔍 Explorer":
+    st.header("Architecture Knowledge Base")
+    
     entries = get_kb_entries()
-    st.write(f"Total architectures: {len(entries)}")
-
-    for entry in entries:
+    st.write(f"**Total architectures:** {len(entries)}")
+    
+    # Search filter
+    search = st.text_input("🔍 Search architectures", "")
+    
+    filtered = entries
+    if search:
+        filtered = [
+            e for e in entries 
+            if search.lower() in e['name'].lower() or 
+               search.lower() in e.get('description', '').lower()
+        ]
+    
+    for entry in filtered:
         with st.expander(f"**{entry['name']}**"):
             st.markdown(entry.get('description', ''))
             st.markdown(f"**Keywords:** {', '.join(entry.get('keywords', []))}")
-            st.markdown(f"**Example queries:** {len(entry.get('example_queries', []))} examples")
+            
+            col1, col2 = st.columns(2)
+            with col1:
+                st.markdown("**Strengths:**")
+                for s in entry.get('strengths', []):
+                    st.markdown(f"- {s}")
+            with col2:
+                st.markdown("**Weaknesses:**")
+                for w in entry.get('weaknesses', []):
+                    st.markdown(f"- {w}")
 
 # ====================================================================
 # HISTORY
 # ====================================================================
-elif page == "History":
+elif page == "📊 History":
     st.header("Recommendation History")
-
+    
     history = get_history(50)
-    st.write(f"Showing {len(history)} recent recommendations")
-
+    st.write(f"**Showing {len(history)} recent queries**")
+    
     for h in history:
-        with st.expander(f"{h.get('timestamp', '')} - {h.get('problem', '')[:80]}..."):
-            st.write(f"**Recommended:** {h.get('recommended', '')}")
-            st.write(f"**Confidence:** {h.get('confidence', 0):.1f}%")
-            st.write(f"**Feedback:** {h.get('feedback', 'None')}")
+        with st.expander(
+            f"{h.get('timestamp', '')} - {h.get('problem', '')[:60]}..."
+        ):
+            col1, col2 = st.columns(2)
+            with col1:
+                st.write(f"**Recommended:** {h.get('recommended', '')}")
+                st.write(f"**Domain:** {h.get('domain', 'N/A')}")
+            with col2:
+                st.write(f"**Confidence:** {h.get('confidence', 0):.1f}%")
+                st.write(f"**Feedback:** {h.get('feedback', 'None')}")
+            
+            if h.get('primary_intent'):
+                st.write(f"**Intent:** {h.get('primary_intent')}")
 
 # ====================================================================
 # SETTINGS
 # ====================================================================
-elif page == "Settings":
-    st.header("Settings")
-
+elif page == "⚙️ Settings":
+    st.header("System Settings")
+    
     with st.form("settings"):
         st.markdown("### Hybrid Scoring Weights")
-        w_embed = st.slider("Embedding Weight", 0.0, 1.0,
-                           st.session_state.settings["w_embed"], step=0.05)
-        w_llm = 1.0 - w_embed
-        st.write(f"LLM Weight: {w_llm:.2f}")
-
+        
+        adaptive = st.checkbox(
+            "Enable Adaptive Weighting",
+            value=st.session_state.settings["adaptive_weights"],
+            help="Automatically adjust weights based on query type"
+        )
+        
+        if not adaptive:
+            w_embed = st.slider(
+                "Embedding Weight",
+                0.0, 1.0,
+                st.session_state.settings["w_embed"],
+                step=0.05
+            )
+            w_llm = 1.0 - w_embed
+            st.write(f"LLM Weight: {w_llm:.2f}")
+        else:
+            w_embed = 0.5
+            w_llm = 0.5
+            st.info("Weights will be calculated dynamically based on query characteristics")
+        
         st.markdown("### Features")
-        enable_boosting = st.checkbox("Enable feature-based score boosting",
-                                     value=st.session_state.settings["enable_boosting"])
-
-        top_k_setting = st.slider("Number of candidates", 3, 10,
-                                 st.session_state.settings["top_k"])
-
-        if st.form_submit_button("Save Settings"):
+        enable_boosting = st.checkbox(
+            "Enable feature-based score boosting",
+            value=st.session_state.settings["enable_boosting"]
+        )
+        
+        top_k_setting = st.slider(
+            "Default number of candidates",
+            3, 10,
+            st.session_state.settings["top_k"]
+        )
+        
+        if st.form_submit_button("💾 Save Settings"):
             st.session_state.settings["w_embed"] = w_embed
             st.session_state.settings["w_llm"] = w_llm
             st.session_state.settings["enable_boosting"] = enable_boosting
             st.session_state.settings["top_k"] = top_k_setting
-            st.success("Settings saved!")
+            st.session_state.settings["adaptive_weights"] = adaptive
+            st.success("✅ Settings saved!")
+
+
+
+            # streamlit run app/streamlit_app.py
